@@ -61,6 +61,25 @@ CREATE TABLE IF NOT EXISTS export_pins (
     PRIMARY KEY (export_id, reading_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pins_reading ON export_pins(reading_id);
+
+-- Two-phase leadership switch: /leadership/prepare stages the new primary's
+-- term, the last seq both logs share (0 when they share nothing) and the new
+-- primary's log tail.  /leadership/commit either promotes it atomically or
+-- rolls the whole attempt back.
+CREATE TABLE IF NOT EXISTS leadership_stage (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    term       INTEGER NOT NULL,
+    common_seq INTEGER NOT NULL,
+    staged_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leadership_stage_ops (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    op         TEXT NOT NULL CHECK (op IN ('insert', 'delete')),
+    reading_id INTEGER NOT NULL,
+    point      TEXT,
+    value      REAL
+);
 """
 
 
@@ -70,6 +89,27 @@ class StoreError(Exception):
 
 class IngestValidationError(StoreError):
     pass
+
+
+class StaleTermError(StoreError):
+    """An ingest whose term does not match the replica's current term."""
+
+    def __init__(self, submitted: int, current: int) -> None:
+        super().__init__(
+            f"term {submitted} does not match the current term {current}; "
+            "only the current term is accepted"
+        )
+        self.submitted_term = submitted
+        self.current_term = current
+
+
+class LeadershipConflict(StoreError):
+    """A leadership commit that fails one of the guarded preconditions."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
 
 
 class ReplayFailure(StoreError):
@@ -121,6 +161,7 @@ class Store:
         with self._lock:
             self.conn.executescript(SCHEMA)
             self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('applied_seq', '0')")
+            self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('term', '0')")
 
     # ------------------------------------------------------------------ utils
 
@@ -147,6 +188,10 @@ class Store:
         row = cur.execute("SELECT value FROM meta WHERE key = 'applied_seq'").fetchone()
         return int(row["value"]) if row else 0
 
+    def _current_term(self, cur: sqlite3.Cursor) -> int:
+        row = cur.execute("SELECT value FROM meta WHERE key = 'term'").fetchone()
+        return int(row["value"]) if row else 0
+
     def _set_meta(self, cur: sqlite3.Cursor, key: str, value: Any) -> None:
         cur.execute(
             "INSERT INTO meta(key, value) VALUES(?, ?) "
@@ -164,35 +209,47 @@ class Store:
 
     # ----------------------------------------------------------------- ingest
 
-    def ingest(self, ops: Iterable[dict[str, Any]]) -> list[int]:
+    @staticmethod
+    def _validate_op(op: dict[str, Any], index: int) -> tuple[str, int, str | None, float | None]:
+        """Validate one commit op; returns the normalised (kind, id, point, value)."""
+        kind = op.get("op")
+        reading_id = op.get("id")
+        if kind not in ("insert", "delete"):
+            raise IngestValidationError(f"op[{index}]: op must be insert or delete")
+        if not isinstance(reading_id, int) or isinstance(reading_id, bool) or reading_id <= 0:
+            raise IngestValidationError(f"op[{index}]: id must be a positive integer")
+        point = op.get("point")
+        value = op.get("value")
+        if kind == "insert":
+            if not isinstance(point, str) or not point.strip():
+                raise IngestValidationError(f"op[{index}]: insert requires a point")
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise IngestValidationError(f"op[{index}]: insert requires a numeric value")
+        else:
+            point = None
+            value = None
+        return kind, reading_id, point, value
+
+    def ingest(self, ops: Iterable[dict[str, Any]], term: int = 0) -> list[int]:
         """Append primary commits to the replica's replay log, in commit order.
 
         Ingest does not change the visible state; the replica only moves
-        forward when replay applies these rows.
+        forward when replay applies these rows.  Only the replica's current
+        term is accepted: any other term (older late commits, or a term from a
+        different primary) is rejected, including after restart, because the
+        term is persisted in ``meta``.
         """
         ops = list(ops)
         if not ops:
             raise IngestValidationError("at least one op is required")
+        normalised = [self._validate_op(op, index) for index, op in enumerate(ops)]
         now = _now()
         seqs: list[int] = []
         with self._tx() as cur:
-            for index, op in enumerate(ops):
-                kind = op.get("op")
-                reading_id = op.get("id")
-                if kind not in ("insert", "delete"):
-                    raise IngestValidationError(f"op[{index}]: op must be insert or delete")
-                if not isinstance(reading_id, int) or isinstance(reading_id, bool) or reading_id <= 0:
-                    raise IngestValidationError(f"op[{index}]: id must be a positive integer")
-                point = op.get("point")
-                value = op.get("value")
-                if kind == "insert":
-                    if not isinstance(point, str) or not point.strip():
-                        raise IngestValidationError(f"op[{index}]: insert requires a point")
-                    if not isinstance(value, (int, float)) or isinstance(value, bool):
-                        raise IngestValidationError(f"op[{index}]: insert requires a numeric value")
-                else:
-                    point = None
-                    value = None
+            current_term = self._current_term(cur)
+            if term != current_term:
+                raise StaleTermError(term, current_term)
+            for kind, reading_id, point, value in normalised:
                 cur.execute(
                     "INSERT INTO oplog(op, reading_id, point, value, committed_at) "
                     "VALUES(?, ?, ?, ?, ?)",
@@ -348,6 +405,136 @@ class Store:
         cur.execute("DELETE FROM export_pins WHERE export_id = ?", (export_id,))
         self._gc_deleted(cur)
         return {"export_id": export_id, "revoked_at": revoked_at, "reason": reason}
+
+    # --------------------------------------------------- leadership switching
+
+    def prepare_switch(self, term: int, common_seq: int, ops: list[dict[str, Any]]) -> dict[str, Any]:
+        """Stage (but do not apply) a leadership-switch proposal.
+
+        Preparation never touches the live log, readings, exports or term: the
+        old primary's commits keep being ingested and replayed while the new
+        primary's log tail is being prepared.  A newer preparation simply
+        replaces the previously staged one.
+        """
+        if not isinstance(term, int) or isinstance(term, bool) or term < 0:
+            raise IngestValidationError("term must be a non-negative integer")
+        if not isinstance(common_seq, int) or isinstance(common_seq, bool) or common_seq < 0:
+            raise IngestValidationError("common_seq must be a non-negative integer (0 = no shared commit)")
+        normalised = [self._validate_op(op, index) for index, op in enumerate(ops)]
+        staged_at = _now()
+        with self._tx() as cur:
+            cur.execute("DELETE FROM leadership_stage_ops")
+            cur.execute("DELETE FROM leadership_stage")
+            cur.execute(
+                "INSERT INTO leadership_stage(id, term, common_seq, staged_at) VALUES(1, ?, ?, ?)",
+                (term, common_seq, staged_at),
+            )
+            for kind, reading_id, point, value in normalised:
+                cur.execute(
+                    "INSERT INTO leadership_stage_ops(op, reading_id, point, value) "
+                    "VALUES(?, ?, ?, ?)",
+                    (kind, reading_id, point, value),
+                )
+            tail_count = len(normalised)
+        return {
+            "staged": True,
+            "term": term,
+            "common_seq": common_seq,
+            "new_ops": tail_count,
+            "staged_at": staged_at,
+        }
+
+    def commit_switch(self, term: int) -> dict[str, Any]:
+        """Promote the staged proposal, or raise :class:`LeadershipConflict`.
+
+        Conflict cases (the whole attempt rolls back, so log, readings and term
+        stay exactly as they were before the call):
+
+        * ``term_changed``       – no proposal staged, or the echoed term no
+          longer matches the staged/current term (another preparation or a
+          previous successful switch happened first);
+        * ``common_seq_not_found`` – a non-zero common seq does not exist in
+          the local log (``common_seq = 0`` is always valid);
+        * ``watermark_past_common`` – the replay watermark already moved past
+          the common seq, so truncating would undo applied commits.
+        """
+        with self._tx() as cur:
+            current_term = self._current_term(cur)
+            staged = cur.execute("SELECT * FROM leadership_stage WHERE id = 1").fetchone()
+            if staged is None or int(staged["term"]) != term or term != current_term:
+                raise LeadershipConflict(
+                    "term_changed",
+                    f"term changed: submitted {term}, staged "
+                    f"{int(staged['term']) if staged is not None else 'none'}, current {current_term}",
+                )
+
+            common_seq = int(staged["common_seq"])
+            if common_seq != 0:
+                exists = cur.execute(
+                    "SELECT 1 FROM oplog WHERE seq = ?", (common_seq,)
+                ).fetchone()
+                if exists is None:
+                    raise LeadershipConflict(
+                        "common_seq_not_found",
+                        f"non-zero common_seq {common_seq} does not exist in the local log",
+                    )
+
+            applied = self._applied_seq(cur)
+            if applied > common_seq:
+                raise LeadershipConflict(
+                    "watermark_past_common",
+                    f"applied watermark {applied} is already past common_seq {common_seq}",
+                )
+
+            old_max = cur.execute("SELECT COALESCE(MAX(seq), 0) AS n FROM oplog").fetchone()["n"]
+            # 1. keep the shared prefix (common commit and everything before it)
+            cur.execute("DELETE FROM oplog WHERE seq > ?", (common_seq,))
+            # 2. reset the AUTOINCREMENT counter to the common seq *before*
+            #    inserting the new tail, so its rows are numbered common_seq+1,
+            #    common_seq+2, ... and later /ingest rows continue after them.
+            #    sqlite_sequence has no PRIMARY KEY constraint, so upsert syntax
+            #    is unavailable; rewrite the row directly (and the table itself
+            #    only exists once an AUTOINCREMENT table has received a row).
+            has_seq_table = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+            ).fetchone()
+            if has_seq_table is not None:
+                cur.execute("DELETE FROM sqlite_sequence WHERE name = 'oplog'")
+                if common_seq:
+                    cur.execute(
+                        "INSERT INTO sqlite_sequence(name, seq) VALUES('oplog', ?)",
+                        (common_seq,),
+                    )
+            # 3. replace the tail with the new primary's log, numbered contiguously
+            now = _now()
+            tail_rows = cur.execute(
+                "SELECT op, reading_id, point, value FROM leadership_stage_ops ORDER BY seq ASC"
+            ).fetchall()
+            new_seqs: list[int] = []
+            for row in tail_rows:
+                cur.execute(
+                    "INSERT INTO oplog(op, reading_id, point, value, committed_at) "
+                    "VALUES(?, ?, ?, ?, ?)",
+                    (row["op"], row["reading_id"], row["point"], row["value"], now),
+                )
+                new_seqs.append(int(cur.lastrowid))
+            new_max = common_seq + len(tail_rows)
+            # 4. bump the term and discard the staged proposal
+            new_term = current_term + 1
+            self._set_meta(cur, "term", new_term)
+            cur.execute("DELETE FROM leadership_stage_ops")
+            cur.execute("DELETE FROM leadership_stage")
+
+        return {
+            "switched": True,
+            "previous_term": current_term,
+            "term": new_term,
+            "common_seq": common_seq,
+            "replaced_ops": int(old_max) - common_seq,
+            "new_ops": len(tail_rows),
+            "new_seqs": new_seqs,
+            "next_seq": new_max + 1,
+        }
 
     # ------------------------------------------------------------------- read
 
@@ -520,9 +707,28 @@ class Store:
                     "       revoked_at, revoked_reason FROM exports ORDER BY created_seq"
                 ).fetchall()
             ]
+            term = int(
+                self.conn.execute("SELECT value FROM meta WHERE key = 'term'").fetchone()["value"]
+            )
+            staged = self.conn.execute("SELECT * FROM leadership_stage WHERE id = 1").fetchone()
+            if staged is not None:
+                pending_switch = {
+                    "term": int(staged["term"]),
+                    "common_seq": int(staged["common_seq"]),
+                    "new_ops": int(
+                        self.conn.execute(
+                            "SELECT COUNT(*) AS n FROM leadership_stage_ops"
+                        ).fetchone()["n"]
+                    ),
+                    "staged_at": staged["staged_at"],
+                }
+            else:
+                pending_switch = None
         return {
+            "term": term,
             "applied_seq": applied,
             "pending_ops": pending,
+            "pending_switch": pending_switch,
             "retention_limit": self.retention_limit,
             "retained_deleted_readings": retained,
             "retained_deleted_count": len(retained),

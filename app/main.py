@@ -14,15 +14,24 @@ from .db import (
     ExportNotFound,
     ExportRevoked,
     IngestValidationError,
+    LeadershipConflict,
     ReplayFailure,
+    StaleTermError,
     Store,
 )
 
 DESCRIPTION = """
-本地演练：只读副本按提交顺序回放主库的新增与到期删除。
+本地演练：只读副本按提交顺序回放主库的新增与到期删除，并在冷库换主后切到新主库。
 
 * **回放**：`POST /ingest` 只把提交追加到回放日志；`POST /replay` 才按 seq（提交顺序）应用，
   失败会整批回滚，读数与导出保持不变。
+* **任期**：`/ingest` 必须携带当前任期（省略按 0 处理），只接收当前任期的提交——
+  旧任期的迟到提交、或其它任期的提交一律拒绝，重启后同样拒绝；`/state` 显示当前任期。
+* **换主（两阶段）**：`POST /leadership/prepare` 提交当前任期、两边最后一条相同提交的序号
+  （没有共同提交填 0）和新主库此后的日志列表（允许为空）；准备期间旧主库的提交照常接收与回放。
+  `POST /leadership/commit` 正式换主：任期已变、非零共同序号不存在、或回放水位已越过共同序号
+  时返回 **409** 且状态完全不变；成功则保留共同提交及此前日志、替换后续日志、任期加一，
+  新日志从共同序号之后连续编号，之后的写入接着编号。
 * **普通查询**：`GET /points/{point}/readings` 只返回回放后的现状（已删读数不出现）。
 * **导出**：`POST /exports` 在开启时固定当时可见的读数编号（不复制读数），
   之后用 `GET /exports/{id}/readings?after=<last id>` 按编号翻页，读原快照。
@@ -40,20 +49,64 @@ class Op(BaseModel):
 
 
 class IngestRequest(BaseModel):
+    term: int = Field(
+        default=0,
+        ge=0,
+        description="current term the replica is in; omitted means 0. "
+        "Only the current term is accepted: any other term is rejected "
+        "with 409 (also after restart).",
+    )
     ops: list[Op] = Field(min_length=1)
 
     model_config = {
         "json_schema_extra": {
             "examples": [
                 {
+                    "term": 0,
                     "ops": [
                         {"op": "insert", "id": 101, "point": "cold-1", "value": -18.5},
                         {"op": "insert", "id": 102, "point": "cold-1", "value": -19.0},
-                    ]
+                    ],
                 }
             ]
         }
     }
+
+
+class PrepareSwitchRequest(BaseModel):
+    term: int = Field(ge=0, description="the replica's current term at preparation time")
+    common_seq: int = Field(
+        ge=0,
+        description="seq of the last identical commit on both logs; 0 when they share nothing",
+    )
+    new_ops: list[Op] = Field(
+        default_factory=list,
+        description="the new primary's log entries after common_seq; may be empty",
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "term": 0,
+                    "common_seq": 3,
+                    "new_ops": [
+                        {"op": "insert", "id": 201, "point": "cold-1", "value": -20.1},
+                        {"op": "delete", "id": 102},
+                    ],
+                }
+            ]
+        }
+    }
+
+
+class CommitSwitchRequest(BaseModel):
+    term: int = Field(
+        ge=0,
+        description="echo the term used at preparation; mismatch is a term_changed conflict",
+    )
+
+    model_config = {"json_schema_extra": {"examples": [{"term": 0}]}}
 
 
 class ReplayRequest(BaseModel):
@@ -91,7 +144,7 @@ def create_app(db_path: str | None = None, retention_limit: int | None = None) -
 
     app = FastAPI(
         title="Cold-store replica replay & export drill",
-        version="1.0.0",
+        version="1.1.0",
         description=DESCRIPTION,
         lifespan=lifespan,
     )
@@ -111,10 +164,49 @@ def create_app(db_path: str | None = None, retention_limit: int | None = None) -
     @app.post("/ingest", summary="Append primary commits to the replay log")
     def ingest(request: Request, body: IngestRequest) -> dict:
         try:
-            seqs = _store(request).ingest([op.model_dump() for op in body.ops])
+            seqs = _store(request).ingest(
+                [op.model_dump() for op in body.ops], term=body.term
+            )
         except IngestValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"accepted": len(seqs), "seqs": seqs}
+        except StaleTermError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "stale_term",
+                    "submitted_term": exc.submitted_term,
+                    "current_term": exc.current_term,
+                    "message": str(exc),
+                },
+            ) from exc
+        return {"accepted": len(seqs), "term": body.term, "seqs": seqs}
+
+    @app.post(
+        "/leadership/prepare",
+        summary="Stage a leadership switch: current term, last shared seq, new primary's log tail",
+    )
+    def prepare_switch(request: Request, body: PrepareSwitchRequest) -> dict:
+        try:
+            return _store(request).prepare_switch(
+                term=body.term,
+                common_seq=body.common_seq,
+                ops=[op.model_dump() for op in body.new_ops],
+            )
+        except IngestValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post(
+        "/leadership/commit",
+        summary="Commit the staged leadership switch atomically (409 conflict leaves everything unchanged)",
+    )
+    def commit_switch(request: Request, body: CommitSwitchRequest) -> dict:
+        try:
+            return _store(request).commit_switch(term=body.term)
+        except LeadershipConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": exc.code, "message": exc.message},
+            ) from exc
 
     @app.post("/replay", summary="Replay pending ops in commit order")
     def replay(request: Request, body: ReplayRequest | None = None) -> dict:
@@ -174,7 +266,7 @@ def create_app(db_path: str | None = None, retention_limit: int | None = None) -
                 },
             ) from exc
 
-    @app.get("/state", summary="Replica watermark, retained deleted readings, export list")
+    @app.get("/state", summary="Current term, replica watermark, retained deleted readings, export list")
     def state(request: Request) -> dict:
         return _store(request).state()
 

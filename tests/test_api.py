@@ -12,8 +12,8 @@ def client(tmp_path):
         yield c
 
 
-def ingest(c, *ops):
-    r = c.post("/ingest", json={"ops": list(ops)})
+def ingest(c, *ops, term=0):
+    r = c.post("/ingest", json={"term": term, "ops": list(ops)})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -229,3 +229,227 @@ def test_export_only_sees_applied_state(client):
 def test_httpx_client_smoke():
     # ensure the pinned httpx/starlette test stack is importable for the harness
     assert httpx.__version__
+
+
+# ------------------------------------------------------- leadership switching
+
+
+def prepare(c, term, common_seq, *new_ops):
+    r = c.post(
+        "/leadership/prepare",
+        json={"term": term, "common_seq": common_seq, "new_ops": list(new_ops)},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def commit(c, term, expect=200):
+    r = c.post("/leadership/commit", json={"term": term})
+    assert r.status_code == expect, r.text
+    return r.json()
+
+
+def test_state_starts_at_term_zero(client):
+    state = client.get("/state").json()
+    assert state["term"] == 0
+    assert state["pending_switch"] is None
+
+
+def test_successful_switch_keeps_prefix_replaces_tail_and_bumps_term(client):
+    # old primary: seqs 1..3 are the shared history (all replayed); seqs 4..5
+    # diverge and stay pending, so the watermark never passes the common seq.
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 1.5), insert(3, "P1", 2.0))
+    client.post("/replay", json={})
+    client.post("/exports", json={"point": "P1"})  # export must survive the switch
+    ingest(client, insert(4, "P1", 99.0))
+    assert client.get("/state").json()["applied_seq"] == 3
+
+    # preparation: shared prefix ends at seq 3; the new primary's tail replaces seq 4+
+    prepared = prepare(client, 0, 3, insert(30, "P1", 3.0), delete(1))
+    assert prepared == {
+        "staged": True,
+        "term": 0,
+        "common_seq": 3,
+        "new_ops": 2,
+        "staged_at": prepared["staged_at"],
+    }
+    # preparing does not change the live log, watermark, readings or term
+    state = client.get("/state").json()
+    assert state["term"] == 0 and state["applied_seq"] == 3 and state["pending_ops"] == 1
+    assert state["pending_switch"] == {
+        "term": 0,
+        "common_seq": 3,
+        "new_ops": 2,
+        "staged_at": state["pending_switch"]["staged_at"],
+    }
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 2, 3]
+
+    # old-primary commits keep flowing in while the switch is being prepared;
+    # they sit pending because applying them would cross the common seq.
+    ingest(client, insert(5, "P1", 5.0))
+    assert client.get("/state").json()["pending_ops"] == 2
+    assert client.get("/state").json()["applied_seq"] == 3
+
+    result = commit(client, 0)
+    assert result["switched"] is True
+    assert result["previous_term"] == 0 and result["term"] == 1
+    assert result["common_seq"] == 3
+    assert result["replaced_ops"] == 2          # old seqs 4 and 5 are discarded
+    assert result["new_ops"] == 2
+    assert result["new_seqs"] == [4, 5]         # renumbered contiguously after common seq
+    assert result["next_seq"] == 6
+
+    state = client.get("/state").json()
+    assert state["term"] == 1
+    assert state["pending_switch"] is None
+    assert state["applied_seq"] == 3            # readings unchanged: watermark still inside prefix
+    assert state["pending_ops"] == 2
+    # visible readings are exactly what seqs 1..3 produced
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 2, 3]
+
+    # later writes continue numbering after the new tail
+    accepted = ingest(client, insert(6, "P1", 6.0), term=1)
+    assert accepted["seqs"] == [6]
+    replayed = client.post("/replay", json={}).json()
+    assert replayed["applied_seq"] == 6
+    # new tail applied: insert 30, delete 1, insert 6; point view is sorted by reading id
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [2, 3, 6, 30]
+
+
+def test_switch_with_empty_tail_resets_autoincrement_and_keeps_continuous_seqs(client):
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0), insert(3, "P1", 3.0))
+    prepare(client, 0, 1)  # no new primary entries yet; old seqs 2..3 are discarded
+    result = commit(client, 0)
+    assert result["new_ops"] == 0 and result["new_seqs"] == []
+    assert result["next_seq"] == 2
+    # the next ingest must take seq 2, not jump after the old max seq 3
+    assert ingest(client, insert(7, "P1", 7.0), term=1)["seqs"] == [2]
+    client.post("/replay", json={})
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 7]
+
+
+def test_switch_with_common_seq_zero_on_fresh_replica(client):
+    prepare(client, 0, 0, insert(1, "P1", 1.0))
+    result = commit(client, 0)
+    assert result["common_seq"] == 0 and result["replaced_ops"] == 0
+    assert result["new_seqs"] == [1] and result["next_seq"] == 2
+    assert client.get("/state").json()["term"] == 1
+
+
+def test_ingest_rejects_stale_term_and_remembers_after_restart(client, tmp_path):
+    db_path = str(tmp_path / "replica.db")
+    ingest(client, insert(1, "P1", 1.0))  # term omitted -> treated as 0, the initial term
+    client.post("/replay", json={})  # watermark = 1, so common_seq 1 remains valid
+    prepare(client, 0, 1, insert(2, "P1", 2.0))
+    commit(client, 0)
+    assert client.get("/state").json()["term"] == 1
+
+    # late old-term commit is rejected with 409 and leaves the log untouched
+    r = client.post("/ingest", json={"term": 0, "ops": [insert(9, "P1", 9.0)]})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["error"] == "stale_term"
+    assert detail["submitted_term"] == 0 and detail["current_term"] == 1
+    # only the new-primary tail is pending; the rejected late commit added nothing
+    assert client.get("/state").json()["pending_ops"] == 1
+
+    # explicit term 0 is stale too; omitting the field is equivalent (default 0)
+    r = client.post("/ingest", json={"ops": [insert(9, "P1", 9.0)]})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "stale_term"
+
+    # /ingest only accepts the current term: a higher term is rejected as well
+    r = client.post("/ingest", json={"term": 5, "ops": [insert(9, "P1", 9.0)]})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "stale_term"
+
+    # current term is accepted; the staged tail already took seq 2, so this is seq 3
+    assert ingest(client, insert(3, "P1", 3.0), term=1)["seqs"] == [3]
+
+    # the term survives a restart: a brand new Store on the same DB file keeps refusing term 0
+    client.app.state.store.close()
+    restarted = create_app(db_path=db_path, retention_limit=2)
+    with TestClient(restarted) as c2:
+        assert c2.get("/state").json()["term"] == 1
+        r = c2.post("/ingest", json={"term": 0, "ops": [insert(10, "P1", 10.0)]})
+        assert r.status_code == 409 and r.json()["detail"]["error"] == "stale_term"
+        assert ingest(c2, insert(10, "P1", 10.0), term=1)["seqs"] == [4]
+
+
+def test_switch_conflict_watermark_past_common_rolls_back_everything(client):
+    ingest(
+        client,
+        insert(1, "P1", 1.0),
+        insert(2, "P1", 2.0),
+        insert(3, "P1", 3.0),
+        delete(2),
+    )
+    client.post("/replay", json={})  # watermark = 4
+    export = client.post("/exports", json={"point": "P1"}).json()
+
+    prepare(client, 0, 2, insert(20, "P1", 20.0))
+    before = client.get("/state").json()  # state at the moment of the commit attempt
+    before_view = client.get("/points/P1/readings").json()
+    r = client.post("/leadership/commit", json={"term": 0})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["error"] == "watermark_past_common"
+
+    after = client.get("/state").json()
+    assert after == before  # log, readings, watermark, term and staged proposal all untouched
+    assert client.get("/points/P1/readings").json() == before_view
+    assert client.get(f"/exports/{export['export_id']}/readings").status_code == 200
+
+    # replaying further still cannot make it valid; a fresh, correct proposal works
+    prepare(client, 0, 4, insert(5, "P1", 5.0))
+    commit(client, 0)
+    assert client.get("/state").json()["term"] == 1
+
+
+def test_switch_conflict_common_seq_not_found(client):
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0))
+    prepare(client, 0, 5)  # log only has seqs 1..2
+    before = client.get("/state").json()  # staged proposal included: this is the pre-attempt state
+    r = client.post("/leadership/commit", json={"term": 0})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "common_seq_not_found"
+    assert client.get("/state").json() == before
+    # the staged proposal is still there and can be replaced by a valid one
+    prepare(client, 0, 2)
+    commit(client, 0)
+    assert client.get("/state").json()["term"] == 1
+
+
+def test_switch_conflict_term_changed(client):
+    ingest(client, insert(1, "P1", 1.0))
+    prepare(client, 0, 1, insert(2, "P1", 2.0))
+
+    # echoing a term that was never staged is a term_changed conflict
+    r = client.post("/leadership/commit", json={"term": 4})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "term_changed"
+
+    # a newer preparation overwrites the old one; committing with the old term now conflicts
+    prepare(client, 0, 1, insert(3, "P1", 3.0))
+    r = client.post("/leadership/commit", json={"term": 4})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "term_changed"
+    assert client.get("/state").json()["term"] == 0  # failed attempts never bump the term
+
+    commit(client, 0)
+    # once committed, nothing remains staged; any commit is a term_changed conflict
+    r = client.post("/leadership/commit", json={"term": 0})
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "term_changed"
+
+
+def test_prepare_and_ingest_validation(client):
+    # malformed preparation payloads are 422 and never stage anything
+    r = client.post(
+        "/leadership/prepare",
+        json={"term": -1, "common_seq": 0, "new_ops": []},
+    )
+    assert r.status_code == 422
+    r = client.post(
+        "/leadership/prepare",
+        json={"term": 0, "common_seq": 1, "new_ops": [{"op": "nope", "id": 1}]},
+    )
+    assert r.status_code == 422
+    assert client.get("/state").json()["pending_switch"] is None
+    # negative term on /ingest is a schema error; stale term is a 409 conflict
+    assert client.post("/ingest", json={"term": -1, "ops": [insert(1, "P1", 1.0)]}).status_code == 422
+
